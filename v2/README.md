@@ -22,5 +22,6 @@ Résultats :
 - Module A au testeur : 413 trades et 83,5 % gagnants sur 2021-2025 (PF 1,34), puis 82 % en 2026 (PF 1,39), mais PF 0,30 d'août à décembre 2026. La règle d'origine échoue sur 11 autres indices.
 - Module A avec limite d'indices simultanés ou sans achat les jours d'annonce (`research/filters.py`, pistes 75-82) : aucun gain, options laissées coupées.
 - Module C, mouvement de la journée sur indices US (`research/intra.py`, piste 93, coupé par défaut) : 9,0 % par an et 10,2 % de baisse maximale au testeur sur 2021-2026, 39 % de gagnants. Chaque année positive, mais p = 0,31 après correction pour 99 pistes et échec sur les indices européens sauf GER40, à peine positif.
+- IA pour écarter les mauvais trades du module C (`research/meta.py`, `meta_robust.py`, pistes 100-102) : arbres, linéaire et réseau de neurones ne font pas mieux que réduire la taille des positions. Le meilleur essai du réseau ne se répète pas avec 12 autres tirages.
 - Tendance tenue plusieurs semaines (`research/trend.py`, pistes 83-92) : les frais de nuit mangent le gain.
 - Module B : PF 1,15 sur 2021-2025, puis 0,93 en 2026.
