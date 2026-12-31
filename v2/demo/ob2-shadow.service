@@ -1,0 +1,12 @@
+[Unit]
+Description=Side log of the frozen network on the demo trades (reads files only, independent of the EA)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/mnt/data/projects/orderBlock/v2/research
+ExecStart=/mnt/data/projects/orderBlock/v2/.venv/bin/python -W ignore shadow.py log
+MemoryMax=4G
+MemorySwapMax=0
+CPUWeight=20
+Nice=15
+TimeoutStartSec=300
