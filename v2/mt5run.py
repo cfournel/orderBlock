@@ -28,7 +28,17 @@ def wine(args, timeout):
     try:
         subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=6G", "-p", "CPUWeight=20", "nice", "-n", "15", "wine", *args], env={**ENV, "DISPLAY": ":97"}, timeout=timeout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t0, quiet = time.time(), 0
-        while time.time() - t0 < timeout and quiet < 4: time.sleep(1.5); quiet = 0 if running() else quiet + 1
+        idle = 0
+        while time.time() - t0 < timeout and quiet < 4:
+            time.sleep(1.5); left = running(); quiet = 0 if left else quiet + 1
+            # tester agents can outlive the terminal: stop the ones started on our own screen
+            cmd = [Path(f"/proc/{p}/cmdline").read_bytes() if Path(f"/proc/{p}").exists() else b"" for p in left]
+            idle = idle + 1 if left and all(b"metatester64" in c or not c for c in cmd) else 0
+            if idle > 6:
+                for p in left:
+                    try:
+                        if b"DISPLAY=:97\0" in Path(f"/proc/{p}/environ").read_bytes(): os.kill(int(p), 15)
+                    except OSError: pass
     finally:
         x.terminate(); x.wait()
 

@@ -22,6 +22,8 @@ input int    InpTrendDays   = 200;    // Trend average (days)
 input int    InpMaxDays     = 10;     // Time limit (daily bars)
 input double InpStopAtr     = 3.0;    // Stop distance (ATR)
 input int    InpEntryHours  = 3;      // No new entry later than this many hours after midnight, server time
+input int    InpMaxTogether = 0;      // Most indices held together, lowest IBS first (0 = no limit)
+input bool   InpSkipNews    = false;  // No entry on the day of a Fed decision, US CPI or jobs report
 input double InpRiskPct     = 0.50;   // Risk per trade (% of equity)
 input double InpMaxOpenRisk = 2.0;    // Total open risk cap (%)
 input int    InpMaxSpreadPt = 0;      // Skip entry above this spread in points (0 = off)
@@ -31,7 +33,10 @@ input int    InpOrbOpen     = 990;    // Cash open, minutes after midnight, serv
 input int    InpOrbRange    = 30;     // Opening range (minutes)
 input int    InpOrbClose    = 1375;   // Flat at, minutes after midnight (22:55)
 input double InpOrbRiskPct  = 0.25;   // Risk per trade of module B (% of equity)
-input long   InpMagic       = 26123101; // Magic of module A (module B uses +1)
+input bool   InpNoise       = false;  // Module C: intraday momentum, lets the gain run until the close (v2/research/intra.py, lead 93)
+input string InpNoiseSymbols= "US500,NAS100,US30"; // Symbols of module C
+input double InpNoiseVol    = 1.26;   // Module C: daily volatility aimed at, % of equity, shared between its symbols
+input long   InpMagic       = 26123101; // Magic of module A (module B uses +1, module C +2)
 input bool   InpAllowLive   = false;  // Allow orders outside the Strategy Tester (demo accounts only)
 input bool   InpAllowReal   = false;  // Also allow a REAL account
 input long   InpAccount     = 0;      // Only trade on this account number (0 = any)
@@ -40,6 +45,11 @@ string   g_sym[];
 datetime g_done[];
 string   g_orb[];
 datetime g_bar[];
+string   g_noi[];
+int      g_slot[];                       // last half hour handled
+datetime g_day[];                        // day the bands were computed for
+struct Bands { double sg[12], prev, dv; bool ok; };
+Bands    g_band[];
 CTrade   g_trade;
 
 // Checked before every order: the terminal can switch account while the EA runs
@@ -101,6 +111,13 @@ int OnInit()
       StringTrimLeft(g_orb[i]); StringTrimRight(g_orb[i]); g_bar[i] = 0;
       if(InpOrb && !SymbolSelect(g_orb[i], true)) { Print("Unknown symbol ", g_orb[i]); return INIT_PARAMETERS_INCORRECT; }
      }
+   int c = StringSplit(InpNoiseSymbols, sep, g_noi);
+   ArrayResize(g_slot, MathMax(c, 0)); ArrayResize(g_day, MathMax(c, 0)); ArrayResize(g_band, MathMax(c, 0));
+   for(int i = 0; i < c; i++)
+     {
+      StringTrimLeft(g_noi[i]); StringTrimRight(g_noi[i]); g_slot[i] = -1; g_day[i] = 0;
+      if(InpNoise && !SymbolSelect(g_noi[i], true)) { Print("Unknown symbol ", g_noi[i]); return INIT_PARAMETERS_INCORRECT; }
+     }
    g_trade.SetDeviationInPoints(50);
    EventSetTimer(30);
    PrintFormat("OrderBlockV2 on account %I64d %s, %s, %s %.2f, leverage 1:%d, orders %s", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER),
@@ -127,6 +144,7 @@ void OnTimer()
 void Scan()
   {
    if(InpOrb) for(int i = 0; i < ArraySize(g_orb); i++) Orb(i);
+   if(InpNoise) for(int i = 0; i < ArraySize(g_noi); i++) Noise(i);
    if(InpDip) for(int i = 0; i < ArraySize(g_sym); i++)
      {
       datetime d0 = iTime(g_sym[i], PERIOD_D1, 0);
@@ -214,6 +232,119 @@ void Orb(const int i)
    if(!(x > 0 ? g_trade.Buy(lots, s, 0, sl, 0, "OB2 orb") : g_trade.Sell(lots, s, 0, sl, 0, "OB2 orb"))) PrintFormat("%s ORB order failed %d", s, g_trade.ResultRetcode());
   }
 
+bool Signal(const string s, double &ibs)
+  {
+   MqlRates r[]; ArraySetAsSeries(r, false);
+   int n = CopyRates(s, PERIOD_D1, 1, InpTrendDays, r);
+   if(n < InpTrendDays || r[n-1].high <= r[n-1].low) return false;
+   double sma = 0; for(int k = 0; k < n; k++) sma += r[k].close; sma /= n;
+   ibs = (r[n-1].close - r[n-1].low) / (r[n-1].high - r[n-1].low);
+   return ibs < InpIbsBuy && r[n-1].close > sma;
+  }
+
+// 1 = room for this entry, 0 = no room, -1 = another symbol has not been handled yet today, ask again
+int Room(const string s, const double ibs, const datetime d0, const datetime now)
+  {
+   int ahead = 0;
+   for(int j = 0; j < ArraySize(g_sym); j++)
+     {
+      if(g_sym[j] == s) continue;
+      ulong t; datetime o; double x;
+      bool held = FindPosition(g_sym[j], t, o, InpMagic), done = g_done[j] == d0;
+      if(done) { if(held) ahead++; continue; }
+      if(held) { if(now - d0 < 4200) return -1; ahead++; }
+      else if(iTime(g_sym[j], PERIOD_D1, 0) == d0 && Signal(g_sym[j], x) && x < ibs) ahead++;
+     }
+   return ahead < InpMaxTogether ? 1 : 0;
+  }
+
+// Release days: the terminal calendar live, a file made from it (Common/Files/ob2_news.csv, one date per line) in the tester
+bool NewsDay(const datetime d0)
+  {
+   if(MQLInfoInteger(MQL_TESTER))
+     {
+      static string days = "";
+      if(days == "")
+        {
+         int f = FileOpen("ob2_news.csv", FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON);
+         if(f == INVALID_HANDLE) { Print("ob2_news.csv missing"); days = "none"; }
+         else { while(!FileIsEnding(f)) days += FileReadString(f) + "|"; FileClose(f); }
+        }
+      return StringFind(days, TimeToString(d0, TIME_DATE)) >= 0;
+     }
+   MqlCalendarValue v[]; int n = CalendarValueHistory(v, d0, d0 + 86399, "US");
+   for(int k = 0; k < n; k++)
+     {
+      MqlCalendarEvent e;
+      if(CalendarEventById(v[k].event_id, e) && (e.event_code == "fed-interest-rate-decision" || e.event_code == "nonfarm-payrolls" || e.event_code == "consumer-price-index-mm")) return true;
+     }
+   return false;
+  }
+
+// Module C. Every 30 minutes from 17:00 to 22:30: long when the price is above the usual range of moves from the 16:30 open and above the VWAP,
+// short in the mirror case, out when it falls back inside, flat at 22:55. The usual range is the 14-day average move at the same time of day.
+#define NOISE_OPEN 990
+#define NOISE_MIN  386
+bool NoiseBands(const string s, const datetime day, Bands &b)
+  {
+   double mv[14][12], cl[15]; int got = 0;
+   for(datetime d = day - 86400; got < 15 && d > day - 40 * 86400; d -= 86400)
+     {
+      MqlRates r[]; ArraySetAsSeries(r, false);
+      int n = CopyRates(s, PERIOD_M1, d + NOISE_OPEN * 60, d + (NOISE_OPEN + NOISE_MIN) * 60 - 1, r);
+      if(n < 1 || r[0].time >= d + (NOISE_OPEN + 1) * 60) continue;
+      cl[got] = r[n-1].close;
+      if(got < 14) for(int h = 0, k = 0; h < 12; h++)
+        {
+         datetime lim = d + (NOISE_OPEN + 30 * (h + 1)) * 60;
+         while(k < n - 1 && r[k+1].time < lim) k++;
+         mv[got][h] = MathAbs(r[k].close / r[0].open - 1);
+        }
+      got++;
+     }
+   if(got < 15) return false;
+   for(int h = 0; h < 12; h++) { b.sg[h] = 0; for(int j = 0; j < 14; j++) b.sg[h] += mv[j][h] / 14; }
+   double m = 0, v = 0; for(int j = 0; j < 14; j++) m += (cl[j] / cl[j+1] - 1) / 14;
+   for(int j = 0; j < 14; j++) v += MathPow(cl[j] / cl[j+1] - 1 - m, 2) / 13;
+   b.prev = cl[0]; b.dv = MathSqrt(v);
+   return b.dv > 0;
+  }
+
+void Noise(const int i)
+  {
+   string s = g_noi[i]; MqlTick tk; datetime b0 = iTime(s, PERIOD_M1, 0);
+   if(b0 == 0 || !SymbolInfoTick(s, tk) || tk.time < b0) return;
+   datetime day = b0 - b0 % 86400; int now = (int)((b0 - day) / 60) - NOISE_OPEN;
+   ulong ticket; datetime opened; bool live = CanTrade();
+   bool held = FindPosition(s, ticket, opened, InpMagic + 2); int pos = !held ? 0 : PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+   g_trade.SetExpertMagicNumber(InpMagic + 2);
+   if(held && (opened < day || now >= NOISE_MIN - 1 || now < 0)) { if(live) g_trade.PositionClose(ticket); return; }
+   int slot = now / 30 - 1;
+   if(now < 30 || slot > 11) return;
+   if(g_day[i] != day) { g_band[i].ok = NoiseBands(s, day, g_band[i]); g_day[i] = day; g_slot[i] = -1; }
+   if(g_slot[i] >= slot || !g_band[i].ok) return;
+   g_slot[i] = slot;
+   if(now % 30 > 5 && pos == 0) return;                                      // started late: wait for the next half hour
+   MqlRates r[]; ArraySetAsSeries(r, false);
+   int n = CopyRates(s, PERIOD_M1, day + NOISE_OPEN * 60, b0 - 1, r);
+   if(n < 20 || r[0].time >= day + (NOISE_OPEN + 1) * 60) return;
+   double pv = 0, vv = 0; for(int k = 0; k < n; k++) { pv += (r[k].high + r[k].low + r[k].close) / 3 * (double)r[k].tick_volume; vv += (double)r[k].tick_volume; }
+   double vw = pv / vv, x = r[n-1].close, op = r[0].open, ub = MathMax(op, g_band[i].prev) * (1 + g_band[i].sg[slot]), lb = MathMin(op, g_band[i].prev) * (1 - g_band[i].sg[slot]);
+   int want = pos;
+   if((pos > 0 && x < MathMax(ub, vw)) || (pos < 0 && x > MathMin(lb, vw))) want = 0;
+   if(want == 0) want = x > ub && x > vw ? 1 : x < lb && x < vw ? -1 : 0;
+   if(slot == 11 && want != pos) want = 0;                                   // no new entry at 22:30
+   if(want == pos) return;
+   if(!live) { PrintFormat("%s NOISE wants %d", s, want); return; }
+   if(held && !g_trade.PositionClose(ticket)) { PrintFormat("%s NOISE close failed %d", s, g_trade.ResultRetcode()); return; }
+   if(want == 0) return;
+   double px = want > 0 ? tk.ask : tk.bid, w = MathMin(6.0, InpNoiseVol / 100.0 / g_band[i].dv) / ArraySize(g_noi), one = LossPerLot(s, px), step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
+   double lots = one > 0 && step > 0 ? MathMin(MathFloor(AccountInfoDouble(ACCOUNT_EQUITY) * w / one / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX)) : 0;
+   if(lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) return;
+   double sl = NormalizeDouble(px * (1 - want * 3 * g_band[i].dv), (int)SymbolInfoInteger(s, SYMBOL_DIGITS));     // emergency stop only, the rule exits first
+   if(!(want > 0 ? g_trade.Buy(lots, s, 0, sl, 0, "OB2 noise") : g_trade.Sell(lots, s, 0, sl, 0, "OB2 noise"))) PrintFormat("%s NOISE order failed %d", s, g_trade.ResultRetcode());
+  }
+
 // Returns true once the day has been fully handled for this symbol
 bool Process(const string s, const datetime d0, const MqlTick &tk)
   {
@@ -248,6 +379,8 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
 
    if(ibs >= InpIbsBuy || r[L].close <= sma) return true;
    if(tk.time - d0 > InpEntryHours * 3600) return true;     // started in the middle of the day: too late for this signal
+   if(InpSkipNews && NewsDay(d0)) return true;
+   if(InpMaxTogether > 0) { int room = Room(s, ibs, d0, tk.time); if(room < 1) return room == 0; }
    double pt = SymbolInfoDouble(s, SYMBOL_POINT);
    if(InpMaxSpreadPt > 0 && (tk.ask - tk.bid) / pt > InpMaxSpreadPt) return false;    // retry on a later tick
    double sl  = NormalizeDouble(tk.ask - InpStopAtr * atr, (int)SymbolInfoInteger(s, SYMBOL_DIGITS));
@@ -272,7 +405,7 @@ double OnTester()
      {
       ulong t = HistoryDealGetTicket(k);
       long mg = HistoryDealGetInteger(t, DEAL_MAGIC);
-      if(mg != InpMagic && mg != InpMagic + 1 && HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_IN) continue;
+      if(mg != InpMagic && mg != InpMagic + 1 && mg != InpMagic + 2 && HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_IN) continue;
       if(HistoryDealGetString(t, DEAL_SYMBOL) == "") continue;
       double p = HistoryDealGetDouble(t, DEAL_PROFIT) + HistoryDealGetDouble(t, DEAL_SWAP) + HistoryDealGetDouble(t, DEAL_COMMISSION);
       if(HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_OUT) { c++; if(p > 0) w++; }

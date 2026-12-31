@@ -20,4 +20,7 @@ Résultats :
 - Un order block touché ne fait pas mieux qu'une zone placée au hasard, et aucun modèle ne les trie de façon rentable.
 - Sur 74 pistes, aucune ne dépasse nettement ce que donnerait la chance (p = 0,46 pour la meilleure).
 - Module A au testeur : 413 trades et 83,5 % gagnants sur 2021-2025 (PF 1,34), puis 82 % en 2026 (PF 1,39), mais PF 0,30 d'août à décembre 2026. La règle d'origine échoue sur 11 autres indices.
+- Module A avec limite d'indices simultanés ou sans achat les jours d'annonce (`research/filters.py`, pistes 75-82) : aucun gain, options laissées coupées.
+- Module C, mouvement de la journée sur indices US (`research/intra.py`, piste 93, coupé par défaut) : 9,0 % par an et 10,2 % de baisse maximale au testeur sur 2021-2026, 39 % de gagnants. Chaque année positive, mais p = 0,31 après correction pour 99 pistes et échec sur les indices européens sauf GER40, à peine positif.
+- Tendance tenue plusieurs semaines (`research/trend.py`, pistes 83-92) : les frais de nuit mangent le gain.
 - Module B : PF 1,15 sur 2021-2025, puis 0,93 en 2026.
