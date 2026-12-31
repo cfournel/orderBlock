@@ -13,7 +13,13 @@ COMMON = P / "drive_c/users/charles/AppData/Roaming/MetaQuotes/Terminal/Common/F
 
 
 def running():
-    return subprocess.run(["pgrep", "-f", r"[t]erminal64\.exe|[m]etatester64\.exe|[M]etaEditor64\.exe"], capture_output=True, text=True).stdout.split()
+    """MetaTrader processes of this prefix only: the demo terminal lives in its own prefix and may keep running."""
+    out = []
+    for p in subprocess.run(["pgrep", "-f", r"[t]erminal64\.exe|[m]etatester64\.exe|[M]etaEditor64\.exe"], capture_output=True, text=True).stdout.split():
+        try: env = Path(f"/proc/{p}/environ").read_bytes()
+        except OSError: continue
+        if b"WINEPREFIX=/mnt/data/.mt5demo\0" not in env: out.append(p)
+    return out
 
 
 def wine(args, timeout):
@@ -48,7 +54,7 @@ def test(a, b, model="1", name="ob2", *kv):
     inp = {k: v.strip('"') for k, v in re.findall(r"^input\s+\w+\s+(Inp\w+)\s*=\s*(\"[^\"]*\"|[^;]+);", src, re.M)}
     inp.update({k: v for k, v in dep.items() if k.startswith("Inp")})
     ini = (f"[Charts]\nProfileLast=OB2Test\n[Experts]\nEnabled=0\nAllowLiveTrading=0\n[Tester]\nExpert=OrderBlockV2\\{EA}\nSymbol=US500\nPeriod=D1\n"
-           f"Model={model}\nOptimization=0\nFromDate={a}\nToDate={b}\nDeposit={dep.get('Deposit', '10000')}\nLeverage=1:100\nCurrency=USD\n"
+           f"Model={model}\nOptimization=0\nFromDate={a}\nToDate={b}\nDeposit={dep.get('Deposit', '10000')}\nLeverage={dep.get('Leverage', '1:100')}\nCurrency={dep.get('Currency', 'USD')}\n"
            f"ExecutionMode=0\nReport={name}\nReplaceReport=1\nShutdownTerminal=1\n[TesterInputs]\n" + "".join(f"{k}={v}\n" for k, v in inp.items()))
     (P / "drive_c/ob2_test.ini").write_text(ini); rep = M / f"{name}.htm"; rep.unlink(missing_ok=True); (COMMON / "ob2_trades.csv").unlink(missing_ok=True)
     t0 = time.time()

@@ -13,6 +13,8 @@ Branche de recherche + EA. Rien ici ne modifie la v1.
 - `ea/OrderBlockV2.mq5` : l'EA. Module A, achat des creux journaliers sur indices US (actif). Module B, cassure des 30 premières minutes (coupé). Aucun ordre réel tant que `InpAllowLive=false`.
 - `mt5run.py compile` / `mt5run.py test 2025.01.01 2026.12.31 4 nom` : compile et teste sur un profil sans EA, trading automatique coupé, puis restaure la configuration du terminal. Refuse de démarrer si MT5 tourne déjà.
 
+Démo : `demo/ob2-demo.service` fait tourner l'EA dans un second MT5 (`/mnt/data/.mt5demo`, dossier Wine à part). `systemctl --user status|stop|start ob2-demo`. L'EA n'envoie d'ordre que sur un compte démo (`InpAllowReal=false`). Chaque transaction est ajoutée à `MQL5/Files/ob2_journal.csv` de ce second MT5, avec le numéro de compte, pour garder la suite si la démo change.
+
 Résultats :
 
 - Un order block touché ne fait pas mieux qu'une zone placée au hasard, et aucun modèle ne les trie de façon rentable.

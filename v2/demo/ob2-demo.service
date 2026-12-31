@@ -1,0 +1,16 @@
+[Unit]
+Description=OrderBlockV2 on the Fusion demo account
+After=network-online.target
+
+[Service]
+ExecStart=/mnt/data/.mt5demo/start.sh
+Restart=always
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=40
+MemoryMax=2G
+CPUWeight=20
+Nice=10
+
+[Install]
+WantedBy=default.target

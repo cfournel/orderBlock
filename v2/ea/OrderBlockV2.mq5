@@ -21,6 +21,7 @@ input double InpIbsExit     = 0.80;   // Exit when IBS is above
 input int    InpTrendDays   = 200;    // Trend average (days)
 input int    InpMaxDays     = 10;     // Time limit (daily bars)
 input double InpStopAtr     = 3.0;    // Stop distance (ATR)
+input int    InpEntryHours  = 3;      // No new entry later than this many hours after midnight, server time
 input double InpRiskPct     = 0.50;   // Risk per trade (% of equity)
 input double InpMaxOpenRisk = 2.0;    // Total open risk cap (%)
 input int    InpMaxSpreadPt = 0;      // Skip entry above this spread in points (0 = off)
@@ -31,13 +32,40 @@ input int    InpOrbRange    = 30;     // Opening range (minutes)
 input int    InpOrbClose    = 1375;   // Flat at, minutes after midnight (22:55)
 input double InpOrbRiskPct  = 0.25;   // Risk per trade of module B (% of equity)
 input long   InpMagic       = 26123101; // Magic of module A (module B uses +1)
-input bool   InpAllowLive   = false;  // Allow orders outside the Strategy Tester
+input bool   InpAllowLive   = false;  // Allow orders outside the Strategy Tester (demo accounts only)
+input bool   InpAllowReal   = false;  // Also allow a REAL account
+input long   InpAccount     = 0;      // Only trade on this account number (0 = any)
 
 string   g_sym[];
 datetime g_done[];
 string   g_orb[];
 datetime g_bar[];
 CTrade   g_trade;
+
+// Checked before every order: the terminal can switch account while the EA runs
+bool CanTrade()
+  {
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+   if(!InpAllowLive) return false;
+   if(InpAccount != 0 && AccountInfoInteger(ACCOUNT_LOGIN) != InpAccount) return false;
+   return InpAllowReal || AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO;
+  }
+
+// Every deal goes to MQL5/Files/ob2_journal.csv, so results survive a change of demo account
+void OnTradeTransaction(const MqlTradeTransaction &tr, const MqlTradeRequest &rq, const MqlTradeResult &rs)
+  {
+   if(MQLInfoInteger(MQL_TESTER) || tr.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(tr.deal)) return;
+   int f = FileOpen("ob2_journal.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, ',');
+   if(f == INVALID_HANDLE) return;
+   if(FileSize(f) == 0) FileWrite(f, "account", "currency", "deal", "position", "symbol", "time", "entry", "type", "price", "volume", "profit", "swap", "commission", "magic", "balance");
+   FileSeek(f, 0, SEEK_END);
+   ulong t = tr.deal;
+   FileWrite(f, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_CURRENCY), t, HistoryDealGetInteger(t, DEAL_POSITION_ID), HistoryDealGetString(t, DEAL_SYMBOL),
+             TimeToString((datetime)HistoryDealGetInteger(t, DEAL_TIME), TIME_DATE | TIME_SECONDS), HistoryDealGetInteger(t, DEAL_ENTRY), HistoryDealGetInteger(t, DEAL_TYPE),
+             HistoryDealGetDouble(t, DEAL_PRICE), HistoryDealGetDouble(t, DEAL_VOLUME), HistoryDealGetDouble(t, DEAL_PROFIT), HistoryDealGetDouble(t, DEAL_SWAP),
+             HistoryDealGetDouble(t, DEAL_COMMISSION), HistoryDealGetInteger(t, DEAL_MAGIC), AccountInfoDouble(ACCOUNT_BALANCE));
+   FileClose(f);
+  }
 
 int OnInit()
   {
@@ -62,6 +90,15 @@ int OnInit()
      }
    g_trade.SetDeviationInPoints(50);
    EventSetTimer(30);
+   PrintFormat("OrderBlockV2 on account %I64d %s, %s, %s %.2f, leverage 1:%d, orders %s", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER),
+               AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO ? "DEMO" : "NOT DEMO", AccountInfoString(ACCOUNT_CURRENCY), AccountInfoDouble(ACCOUNT_BALANCE),
+               (int)AccountInfoInteger(ACCOUNT_LEVERAGE), CanTrade() && TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) && MQLInfoInteger(MQL_TRADE_ALLOWED) ? "ON" : "OFF");
+   if(!MQLInfoInteger(MQL_TESTER)) for(int i = 0; i < n; i++)
+     {
+      string s = g_sym[i]; MqlRates r[]; int b = CopyRates(s, PERIOD_D1, 1, 205, r); double mn = SymbolInfoDouble(s, SYMBOL_VOLUME_MIN);
+      double atr = 0; for(int k = MathMax(b - 14, 0); k < b; k++) atr += (r[k].high - r[k].low) / 14.0;
+      PrintFormat("%s: %d daily bars, trade mode %d, min lot %.2f, risk of min lot %.2f %s", s, b, (int)SymbolInfoInteger(s, SYMBOL_TRADE_MODE), mn, LossPerLot(s, InpStopAtr * atr) * mn, AccountInfoString(ACCOUNT_CURRENCY));
+     }
    return INIT_SUCCEEDED;
   }
 
@@ -133,7 +170,7 @@ void Orb(const int i)
    if(b0 == 0 || b0 == g_bar[i] || !SymbolInfoTick(s, tk) || tk.time < b0) return;
    datetime day = b0 - b0 % 86400;
    int now = (int)((b0 - day) / 60);
-   bool live = MQLInfoInteger(MQL_TESTER) || InpAllowLive;
+   bool live = CanTrade();
    ulong ticket; datetime opened;
    g_trade.SetExpertMagicNumber(InpMagic + 1);
    if(FindPosition(s, ticket, opened, InpMagic + 1))
@@ -178,7 +215,7 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
       atr += (tr - atr) / 14.0;
      }
 
-   bool live = MQLInfoInteger(MQL_TESTER) || InpAllowLive;
+   bool live = CanTrade();
    ulong ticket; datetime opened;
    g_trade.SetExpertMagicNumber(InpMagic);
    if(FindPosition(s, ticket, opened, InpMagic))
@@ -192,6 +229,7 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
      }
 
    if(ibs >= InpIbsBuy || r[L].close <= sma) return true;
+   if(tk.time - d0 > InpEntryHours * 3600) return true;     // started in the middle of the day: too late for this signal
    double pt = SymbolInfoDouble(s, SYMBOL_POINT);
    if(InpMaxSpreadPt > 0 && (tk.ask - tk.bid) / pt > InpMaxSpreadPt) return false;    // retry on a later tick
    double sl  = NormalizeDouble(tk.ask - InpStopAtr * atr, (int)SymbolInfoInteger(s, SYMBOL_DIGITS));
