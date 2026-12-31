@@ -36,6 +36,7 @@ input double InpOrbRiskPct  = 0.25;   // Risk per trade of module B (% of equity
 input bool   InpNoise       = false;  // Module C: intraday momentum, lets the gain run until the close (v2/research/intra.py, lead 93)
 input string InpNoiseSymbols= "US500,NAS100,US30"; // Symbols of module C
 input double InpNoiseVol    = 1.26;   // Module C: daily volatility aimed at, % of equity, shared between its symbols
+input double InpCapital     = 0;      // Own capital of each module: sized on this + its own results (0 = account equity)
 input long   InpMagic       = 26123101; // Magic of module A (module B uses +1, module C +2)
 input bool   InpAllowLive   = false;  // Allow orders outside the Strategy Tester (demo accounts only)
 input bool   InpAllowReal   = false;  // Also allow a REAL account
@@ -127,6 +128,9 @@ int OnInit()
      {
       string s = g_sym[i]; MqlRates r[]; int b = CopyRates(s, PERIOD_D1, 1, 205, r); double mn = SymbolInfoDouble(s, SYMBOL_VOLUME_MIN);
       double atr = 0; for(int k = MathMax(b - 14, 0); k < b; k++) atr += (r[k].high - r[k].low) / 14.0;
+      double mg = 0; if(!OrderCalcMargin(ORDER_TYPE_BUY, s, 1.0, SymbolInfoDouble(s, SYMBOL_ASK), mg)) mg = 0;
+      Bands bd; bd.dv = 0; bool ready = InpNoise && NoiseBands(s, TimeCurrent() - TimeCurrent() % 86400, bd);
+      if(InpNoise) PrintFormat("%s: module C bands %s, daily volatility %.2f %%, margin of 1 lot %.2f, value of 1 lot %.2f", s, ready ? "ready" : "MISSING", bd.dv * 100, mg, LossPerLot(s, SymbolInfoDouble(s, SYMBOL_ASK)));
       PrintFormat("%s: %d daily bars, trade mode %d, min lot %.2f, risk of min lot %.2f %s", s, b, (int)SymbolInfoInteger(s, SYMBOL_TRADE_MODE), mn, LossPerLot(s, InpStopAtr * atr) * mn, AccountInfoString(ACCOUNT_CURRENCY));
      }
    return INIT_SUCCEEDED;
@@ -144,7 +148,7 @@ void OnTimer()
 void Scan()
   {
    if(InpOrb) for(int i = 0; i < ArraySize(g_orb); i++) Orb(i);
-   if(InpNoise) for(int i = 0; i < ArraySize(g_noi); i++) Noise(i);
+   for(int i = 0; i < ArraySize(g_noi); i++) Noise(i);
    if(InpDip) for(int i = 0; i < ArraySize(g_sym); i++)
      {
       datetime d0 = iTime(g_sym[i], PERIOD_D1, 0);
@@ -176,24 +180,41 @@ double LossPerLot(const string s, const double dist)
    return (ts > 0) ? dist / ts * tv : 0;
   }
 
-double OpenRiskPct()
+// What a module trades on. With InpCapital the gains and losses of one module never change the size of another.
+double Equity(const long magic)
+  {
+   if(InpCapital <= 0) return AccountInfoDouble(ACCOUNT_EQUITY);
+   double e = InpCapital; string mine = "|";
+   for(int k = PositionsTotal() - 1; k >= 0; k--)
+      if(PositionGetTicket(k) > 0 && PositionGetInteger(POSITION_MAGIC) == magic) e += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   HistorySelect(0, TimeCurrent() + 86400);
+   for(int k = 0; k < HistoryDealsTotal(); k++)
+     {
+      ulong t = HistoryDealGetTicket(k); string id = IntegerToString(HistoryDealGetInteger(t, DEAL_POSITION_ID)) + "|";
+      if(HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_IN && HistoryDealGetInteger(t, DEAL_MAGIC) == magic) mine += id;   // a stop may not carry the magic: follow the position
+      if(StringFind(mine, "|" + id) >= 0) e += HistoryDealGetDouble(t, DEAL_PROFIT) + HistoryDealGetDouble(t, DEAL_SWAP) + HistoryDealGetDouble(t, DEAL_COMMISSION);
+     }
+   return MathMax(e, 0);
+  }
+
+double OpenRiskPct(const long magic)
   {
    double sum = 0;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
      {
-      if(PositionGetTicket(k) == 0 || (PositionGetInteger(POSITION_MAGIC) != InpMagic && PositionGetInteger(POSITION_MAGIC) != InpMagic + 1)) continue;
+      if(PositionGetTicket(k) == 0 || PositionGetInteger(POSITION_MAGIC) != magic) continue;
       double d = PositionGetDouble(POSITION_PRICE_OPEN) - PositionGetDouble(POSITION_SL);
       if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL) d = -d;
       sum += LossPerLot(PositionGetString(POSITION_SYMBOL), MathMax(d, 0)) * PositionGetDouble(POSITION_VOLUME);
      }
-   return 100.0 * sum / AccountInfoDouble(ACCOUNT_EQUITY);
+   double e = Equity(magic); return e > 0 ? 100.0 * sum / e : 100;
   }
 
-double Lots(const string s, const double lossPerLot, const double riskPct)
+double Lots(const string s, const double lossPerLot, const double riskPct, const long magic)
   {
-   double risk = MathMin(riskPct, InpMaxOpenRisk - OpenRiskPct()), step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
+   double risk = MathMin(riskPct, InpMaxOpenRisk - OpenRiskPct(magic)), step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
    if(risk <= 0 || lossPerLot <= 0 || step <= 0) return 0;
-   return MathMin(MathFloor(AccountInfoDouble(ACCOUNT_EQUITY) * risk / 100.0 / lossPerLot / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX));
+   return MathMin(MathFloor(Equity(magic) * risk / 100.0 / lossPerLot / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX));
   }
 
 // Module B: first M1 close outside the opening range, stop on the other side, flat before the close.
@@ -226,7 +247,7 @@ void Orb(const int i)
    if(k >= n) return;
    int x = r[n-1].close > hi ? 1 : r[n-1].close < lo ? -1 : 0;
    if(x == 0) return;
-   double px = x > 0 ? tk.ask : tk.bid, sl = NormalizeDouble(x > 0 ? lo : hi, (int)SymbolInfoInteger(s, SYMBOL_DIGITS)), lots = Lots(s, LossPerLot(s, x * (px - sl)), InpOrbRiskPct);
+   double px = x > 0 ? tk.ask : tk.bid, sl = NormalizeDouble(x > 0 ? lo : hi, (int)SymbolInfoInteger(s, SYMBOL_DIGITS)), lots = Lots(s, LossPerLot(s, x * (px - sl)), InpOrbRiskPct, InpMagic + 1);
    if(x * (px - sl) <= 0 || lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) return;
    if(!live) { PrintFormat("%s ORB %s lots=%.2f sl=%.2f", s, x > 0 ? "BUY" : "SELL", lots, sl); return; }
    if(!(x > 0 ? g_trade.Buy(lots, s, 0, sl, 0, "OB2 orb") : g_trade.Sell(lots, s, 0, sl, 0, "OB2 orb"))) PrintFormat("%s ORB order failed %d", s, g_trade.ResultRetcode());
@@ -318,7 +339,8 @@ void Noise(const int i)
    ulong ticket; datetime opened; bool live = CanTrade();
    bool held = FindPosition(s, ticket, opened, InpMagic + 2); int pos = !held ? 0 : PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
    g_trade.SetExpertMagicNumber(InpMagic + 2);
-   if(held && (opened < day || now >= NOISE_MIN - 1 || now < 0)) { if(live) g_trade.PositionClose(ticket); return; }
+   if(held && (!InpNoise || opened < day || now >= NOISE_MIN - 1 || now < 0)) { if(live) g_trade.PositionClose(ticket); return; }
+   if(!InpNoise) return;
    int slot = now / 30 - 1;
    if(now < 30 || slot > 11) return;
    if(g_day[i] != day) { g_band[i].ok = NoiseBands(s, day, g_band[i]); g_day[i] = day; g_slot[i] = -1; }
@@ -339,7 +361,7 @@ void Noise(const int i)
    if(held && !g_trade.PositionClose(ticket)) { PrintFormat("%s NOISE close failed %d", s, g_trade.ResultRetcode()); return; }
    if(want == 0) return;
    double px = want > 0 ? tk.ask : tk.bid, w = MathMin(6.0, InpNoiseVol / 100.0 / g_band[i].dv) / ArraySize(g_noi), one = LossPerLot(s, px), step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
-   double lots = one > 0 && step > 0 ? MathMin(MathFloor(AccountInfoDouble(ACCOUNT_EQUITY) * w / one / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX)) : 0;
+   double lots = one > 0 && step > 0 ? MathMin(MathFloor(Equity(InpMagic + 2) * w / one / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX)) : 0;
    if(lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) return;
    double sl = NormalizeDouble(px * (1 - want * 3 * g_band[i].dv), (int)SymbolInfoInteger(s, SYMBOL_DIGITS));     // emergency stop only, the rule exits first
    if(!(want > 0 ? g_trade.Buy(lots, s, 0, sl, 0, "OB2 noise") : g_trade.Sell(lots, s, 0, sl, 0, "OB2 noise"))) PrintFormat("%s NOISE order failed %d", s, g_trade.ResultRetcode());
@@ -386,7 +408,7 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
    double sl  = NormalizeDouble(tk.ask - InpStopAtr * atr, (int)SymbolInfoInteger(s, SYMBOL_DIGITS));
    double lpl = LossPerLot(s, tk.ask - sl);
    if(lpl <= 0) return false;
-   double lots = Lots(s, lpl, InpRiskPct);
+   double lots = Lots(s, lpl, InpRiskPct, InpMagic);
    if(lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) { PrintFormat("%s signal skipped, size below minimum", s); return true; }
    if(!live) { PrintFormat("%s BUY ibs=%.2f lots=%.2f sl=%.2f", s, ibs, lots, sl); return true; }
    if(!g_trade.Buy(lots, s, 0, sl, 0, StringFormat("OB2 ibs=%.2f", ibs)))
