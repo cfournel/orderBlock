@@ -7,8 +7,15 @@ Branche de recherche + EA. Rien ici ne modifie la v1.
 - `research/wf.py`, `research/cnn.py` : LightGBM et réseau de neurones, validation chronologique.
 - `research/v1pattern.py` : le motif brut de la v1 dans le même simulateur.
 - `research/dip.py`, `research/ibs.py`, `research/holdout.py` : règle journalière sur indices.
-- `ea/OrderBlockV2.mq5` : l'EA. Aucun ordre réel tant que `InpAllowLive=false`.
+- `research/run.sh script.py` : lance un script de recherche avec un plafond de 4 Go de mémoire et une priorité basse. À utiliser toujours.
+- `research/leads.py` (01-20), `ml.py` et `ml2.py` (21-29), `leads2.py` (30-46), `leads3.py` (47-54), `night.py` (55-66), `ml3.py` (67), `us.py` (68-72), `orb.py` (73-74) : les 74 pistes, `vision.py` : le modèle visuel.
+- `research/luck.py` : le meilleur score que la chance seule donnerait sur l'ensemble des pistes. `final.py`, `tester_split.py` : contrôles par période et par marché.
+- `ea/OrderBlockV2.mq5` : l'EA. Module A, achat des creux journaliers sur indices US (actif). Module B, cassure des 30 premières minutes (coupé). Aucun ordre réel tant que `InpAllowLive=false`.
 - `mt5run.py compile` / `mt5run.py test 2025.01.01 2026.12.31 4 nom` : compile et teste sur un profil sans EA, trading automatique coupé, puis restaure la configuration du terminal. Refuse de démarrer si MT5 tourne déjà.
 
-Résultat principal : un order block touché ne fait pas mieux qu'une zone placée au hasard (M15, H1, H4, D1), et aucun modèle ne les trie de façon rentable.
-La règle journalière sur indices gagne environ 70 % de ses trades, mais août-décembre 2026 est perdant.
+Résultats :
+
+- Un order block touché ne fait pas mieux qu'une zone placée au hasard, et aucun modèle ne les trie de façon rentable.
+- Sur 74 pistes, aucune ne dépasse nettement ce que donnerait la chance (p = 0,46 pour la meilleure).
+- Module A au testeur : 413 trades et 83,5 % gagnants sur 2021-2025 (PF 1,34), puis 82 % en 2026 (PF 1,39), mais PF 0,30 d'août à décembre 2026. La règle d'origine échoue sur 11 autres indices.
+- Module B : PF 1,15 sur 2021-2025, puis 0,93 en 2026.

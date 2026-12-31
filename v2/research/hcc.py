@@ -13,7 +13,7 @@ def read_hcc(path, daily=False):
     b = Path(path).read_bytes()
     first = struct.unpack_from("<I", b, IDX0 + 14)[0]
     out = []
-    for p in range(IDX0, first - IDXSZ + 1, IDXSZ):
+    for p in range(IDX0, min(first - IDXSZ + 1, IDX0 + 828 * IDXSZ), IDXSZ):   # the table has 828 slots; what follows can be stale data, and read as slots it fills the RAM
         n, off = struct.unpack_from("<H", b, p + 2)[0], struct.unpack_from("<I", b, p + 14)[0]
         if n == 0 or off == 0 or off + BLK_HDR + n * RATE.itemsize > len(b):
             continue

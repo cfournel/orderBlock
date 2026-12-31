@@ -1,16 +1,21 @@
 //+------------------------------------------------------------------+
-//| OrderBlockV2 - daily dip buying on indices                        |
+//| OrderBlockV2 - two independent modules on US indices              |
+//| A. Daily dip buying (below).  B. 30-minute opening range breakout,|
+//|    flat every evening, off by default (v2/research/orb.py).       |
 //| Signal on the closed D1 bar, orders at the next D1 open.          |
 //| Entry : close in the bottom part of the day's range (IBS), above  |
 //|         the 200-day average. Exit: close in the top part of the   |
 //|         range, or time limit. Protective stop: N x ATR(14, D1).   |
-//| Mirrors v2/research/ibs.py (run(..., stop=3)).                    |
+//| Mirrors v2/research/leads2.py run(..., stop=3); with              |
+//| InpExitProfit the exit is the first daily close in profit.        |
 //+------------------------------------------------------------------+
 #property copyright "cfournel"
-#property version   "2.00"
+#property version   "2.10"
 #include <Trade/Trade.mqh>
 
-input string InpSymbols     = "US500,NAS100,US30,GER40"; // Symbols to trade
+input bool   InpDip         = true;   // Module A: daily dip buying
+input string InpSymbols     = "US500,NAS100,US30,US2000"; // Symbols to trade
+input bool   InpExitProfit  = true;   // Exit at the first daily close in profit (false = IBS exit)
 input double InpIbsBuy      = 0.20;   // Buy when IBS is below
 input double InpIbsExit     = 0.80;   // Exit when IBS is above
 input int    InpTrendDays   = 200;    // Trend average (days)
@@ -19,11 +24,19 @@ input double InpStopAtr     = 3.0;    // Stop distance (ATR)
 input double InpRiskPct     = 0.50;   // Risk per trade (% of equity)
 input double InpMaxOpenRisk = 2.0;    // Total open risk cap (%)
 input int    InpMaxSpreadPt = 0;      // Skip entry above this spread in points (0 = off)
-input long   InpMagic       = 26123101;
+input bool   InpOrb         = false;  // Module B: opening range breakout
+input string InpOrbSymbols  = "US500,NAS100,US30"; // Symbols of module B
+input int    InpOrbOpen     = 990;    // Cash open, minutes after midnight, server time (16:30)
+input int    InpOrbRange    = 30;     // Opening range (minutes)
+input int    InpOrbClose    = 1375;   // Flat at, minutes after midnight (22:55)
+input double InpOrbRiskPct  = 0.25;   // Risk per trade of module B (% of equity)
+input long   InpMagic       = 26123101; // Magic of module A (module B uses +1)
 input bool   InpAllowLive   = false;  // Allow orders outside the Strategy Tester
 
 string   g_sym[];
 datetime g_done[];
+string   g_orb[];
+datetime g_bar[];
 CTrade   g_trade;
 
 int OnInit()
@@ -40,7 +53,13 @@ int OnInit()
       if(!SymbolSelect(g_sym[i], true)) { Print("Unknown symbol ", g_sym[i]); return INIT_PARAMETERS_INCORRECT; }
       g_done[i] = 0;
      }
-   g_trade.SetExpertMagicNumber(InpMagic);
+   int m = StringSplit(InpOrbSymbols, sep, g_orb);
+   ArrayResize(g_bar, MathMax(m, 0));
+   for(int i = 0; i < m; i++)
+     {
+      StringTrimLeft(g_orb[i]); StringTrimRight(g_orb[i]); g_bar[i] = 0;
+      if(InpOrb && !SymbolSelect(g_orb[i], true)) { Print("Unknown symbol ", g_orb[i]); return INIT_PARAMETERS_INCORRECT; }
+     }
    g_trade.SetDeviationInPoints(50);
    EventSetTimer(30);
    return INIT_SUCCEEDED;
@@ -52,7 +71,8 @@ void OnTimer() { Scan(); }
 
 void Scan()
   {
-   for(int i = 0; i < ArraySize(g_sym); i++)
+   if(InpOrb) for(int i = 0; i < ArraySize(g_orb); i++) Orb(i);
+   if(InpDip) for(int i = 0; i < ArraySize(g_sym); i++)
      {
       datetime d0 = iTime(g_sym[i], PERIOD_D1, 0);
       if(d0 == 0 || d0 == g_done[i]) continue;
@@ -63,12 +83,12 @@ void Scan()
      }
   }
 
-bool FindPosition(const string s, ulong &ticket, datetime &opened)
+bool FindPosition(const string s, ulong &ticket, datetime &opened, const long magic)
   {
    for(int k = PositionsTotal() - 1; k >= 0; k--)
      {
       ulong t = PositionGetTicket(k);
-      if(t == 0 || PositionGetString(POSITION_SYMBOL) != s || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      if(t == 0 || PositionGetString(POSITION_SYMBOL) != s || PositionGetInteger(POSITION_MAGIC) != magic) continue;
       ticket = t; opened = (datetime)PositionGetInteger(POSITION_TIME);
       return true;
      }
@@ -88,11 +108,55 @@ double OpenRiskPct()
    double sum = 0;
    for(int k = PositionsTotal() - 1; k >= 0; k--)
      {
-      if(PositionGetTicket(k) == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+      if(PositionGetTicket(k) == 0 || (PositionGetInteger(POSITION_MAGIC) != InpMagic && PositionGetInteger(POSITION_MAGIC) != InpMagic + 1)) continue;
       double d = PositionGetDouble(POSITION_PRICE_OPEN) - PositionGetDouble(POSITION_SL);
+      if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL) d = -d;
       sum += LossPerLot(PositionGetString(POSITION_SYMBOL), MathMax(d, 0)) * PositionGetDouble(POSITION_VOLUME);
      }
    return 100.0 * sum / AccountInfoDouble(ACCOUNT_EQUITY);
+  }
+
+double Lots(const string s, const double lossPerLot, const double riskPct)
+  {
+   double risk = MathMin(riskPct, InpMaxOpenRisk - OpenRiskPct()), step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
+   if(risk <= 0 || lossPerLot <= 0 || step <= 0) return 0;
+   return MathMin(MathFloor(AccountInfoDouble(ACCOUNT_EQUITY) * risk / 100.0 / lossPerLot / step) * step, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX));
+  }
+
+// Module B: first M1 close outside the opening range, stop on the other side, flat before the close.
+// Reads the day again from the bars each minute, so a restart cannot take a late or second entry.
+void Orb(const int i)
+  {
+   string s = g_orb[i];
+   datetime b0 = iTime(s, PERIOD_M1, 0);
+   MqlTick tk;
+   if(b0 == 0 || b0 == g_bar[i] || !SymbolInfoTick(s, tk) || tk.time < b0) return;
+   datetime day = b0 - b0 % 86400;
+   int now = (int)((b0 - day) / 60);
+   bool live = MQLInfoInteger(MQL_TESTER) || InpAllowLive;
+   ulong ticket; datetime opened;
+   g_trade.SetExpertMagicNumber(InpMagic + 1);
+   if(FindPosition(s, ticket, opened, InpMagic + 1))
+     {
+      if((now >= InpOrbClose || opened < day) && live && !g_trade.PositionClose(ticket)) { PrintFormat("%s ORB close failed %d", s, g_trade.ResultRetcode()); return; }
+      g_bar[i] = b0; return;
+     }
+   g_bar[i] = b0;
+   if(now <= InpOrbOpen + InpOrbRange || now >= InpOrbClose) return;
+   MqlRates r[]; ArraySetAsSeries(r, false);
+   int n = CopyRates(s, PERIOD_M1, day + InpOrbOpen * 60, b0 - 1, r);       // closed bars since the open
+   datetime end = day + (InpOrbOpen + InpOrbRange) * 60;
+   double hi = 0, lo = DBL_MAX; int k = 0;
+   for(; k < n && r[k].time < end; k++) { hi = MathMax(hi, r[k].high); lo = MathMin(lo, r[k].low); }
+   if(k < InpOrbRange - 5) return;
+   for(int q = k; q < n - 1; q++) if(r[q].close > hi || r[q].close < lo) return;    // the first break is already behind us
+   if(k >= n) return;
+   int x = r[n-1].close > hi ? 1 : r[n-1].close < lo ? -1 : 0;
+   if(x == 0) return;
+   double px = x > 0 ? tk.ask : tk.bid, sl = NormalizeDouble(x > 0 ? lo : hi, (int)SymbolInfoInteger(s, SYMBOL_DIGITS)), lots = Lots(s, LossPerLot(s, x * (px - sl)), InpOrbRiskPct);
+   if(x * (px - sl) <= 0 || lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) return;
+   if(!live) { PrintFormat("%s ORB %s lots=%.2f sl=%.2f", s, x > 0 ? "BUY" : "SELL", lots, sl); return; }
+   if(!(x > 0 ? g_trade.Buy(lots, s, 0, sl, 0, "OB2 orb") : g_trade.Sell(lots, s, 0, sl, 0, "OB2 orb"))) PrintFormat("%s ORB order failed %d", s, g_trade.ResultRetcode());
   }
 
 // Returns true once the day has been fully handled for this symbol
@@ -116,10 +180,13 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
 
    bool live = MQLInfoInteger(MQL_TESTER) || InpAllowLive;
    ulong ticket; datetime opened;
-   if(FindPosition(s, ticket, opened))
+   g_trade.SetExpertMagicNumber(InpMagic);
+   if(FindPosition(s, ticket, opened, InpMagic))
      {
+      double entry = PositionGetDouble(POSITION_PRICE_OPEN);
       int held = iBarShift(s, PERIOD_D1, opened) - 1;   // closed bars after the entry bar
-      if(ibs <= InpIbsExit && held < InpMaxDays) return true;
+      bool leave = InpExitProfit ? (held >= 0 && r[L].close > entry) : ibs > InpIbsExit;
+      if(!leave && held < InpMaxDays) return true;
       if(!live) { PrintFormat("%s EXIT ibs=%.2f", s, ibs); return true; }
       if(!g_trade.PositionClose(ticket)) { PrintFormat("%s close failed %d", s, g_trade.ResultRetcode()); return false; }
      }
@@ -130,10 +197,7 @@ bool Process(const string s, const datetime d0, const MqlTick &tk)
    double sl  = NormalizeDouble(tk.ask - InpStopAtr * atr, (int)SymbolInfoInteger(s, SYMBOL_DIGITS));
    double lpl = LossPerLot(s, tk.ask - sl);
    if(lpl <= 0) return false;
-   double risk = MathMin(InpRiskPct, InpMaxOpenRisk - OpenRiskPct());
-   double step = SymbolInfoDouble(s, SYMBOL_VOLUME_STEP);
-   double lots = MathFloor(AccountInfoDouble(ACCOUNT_EQUITY) * risk / 100.0 / lpl / step) * step;
-   lots = MathMin(lots, SymbolInfoDouble(s, SYMBOL_VOLUME_MAX));
+   double lots = Lots(s, lpl, InpRiskPct);
    if(lots < SymbolInfoDouble(s, SYMBOL_VOLUME_MIN)) { PrintFormat("%s signal skipped, size below minimum", s); return true; }
    if(!live) { PrintFormat("%s BUY ibs=%.2f lots=%.2f sl=%.2f", s, ibs, lots, sl); return true; }
    if(!g_trade.Buy(lots, s, 0, sl, 0, StringFormat("OB2 ibs=%.2f", ibs)))
@@ -146,19 +210,20 @@ double OnTester()
   {
    HistorySelect(0, TimeCurrent());
    int f = FileOpen("ob2_trades.csv", FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_COMMON, ',');
-   if(f != INVALID_HANDLE) FileWrite(f, "position", "symbol", "time", "entry", "price", "volume", "profit", "swap", "commission", "reason");
+   if(f != INVALID_HANDLE) FileWrite(f, "position", "symbol", "time", "entry", "price", "volume", "profit", "swap", "commission", "reason", "magic");
    int w = 0, c = 0;
    for(int k = 0; k < HistoryDealsTotal(); k++)
      {
       ulong t = HistoryDealGetTicket(k);
-      if(HistoryDealGetInteger(t, DEAL_MAGIC) != InpMagic && HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_IN) continue;
+      long mg = HistoryDealGetInteger(t, DEAL_MAGIC);
+      if(mg != InpMagic && mg != InpMagic + 1 && HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_IN) continue;
       if(HistoryDealGetString(t, DEAL_SYMBOL) == "") continue;
       double p = HistoryDealGetDouble(t, DEAL_PROFIT) + HistoryDealGetDouble(t, DEAL_SWAP) + HistoryDealGetDouble(t, DEAL_COMMISSION);
       if(HistoryDealGetInteger(t, DEAL_ENTRY) == DEAL_ENTRY_OUT) { c++; if(p > 0) w++; }
       if(f != INVALID_HANDLE)
          FileWrite(f, HistoryDealGetInteger(t, DEAL_POSITION_ID), HistoryDealGetString(t, DEAL_SYMBOL), TimeToString((datetime)HistoryDealGetInteger(t, DEAL_TIME)),
                    HistoryDealGetInteger(t, DEAL_ENTRY), HistoryDealGetDouble(t, DEAL_PRICE), HistoryDealGetDouble(t, DEAL_VOLUME), HistoryDealGetDouble(t, DEAL_PROFIT),
-                   HistoryDealGetDouble(t, DEAL_SWAP), HistoryDealGetDouble(t, DEAL_COMMISSION), HistoryDealGetInteger(t, DEAL_REASON));
+                   HistoryDealGetDouble(t, DEAL_SWAP), HistoryDealGetDouble(t, DEAL_COMMISSION), HistoryDealGetInteger(t, DEAL_REASON), mg);
      }
    if(f != INVALID_HANDLE) FileClose(f);
    return (c > 0) ? 100.0 * w / c : 0;
