@@ -51,21 +51,34 @@ bool CanTrade()
    return InpAllowReal || AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO;
   }
 
-// Every deal goes to MQL5/Files/ob2_journal.csv, so results survive a change of demo account
-void OnTradeTransaction(const MqlTradeTransaction &tr, const MqlTradeRequest &rq, const MqlTradeResult &rs)
+// Every deal goes to MQL5/Files/ob2_journal.csv, so results survive a change of demo account.
+// Rebuilt from the account history: a stop hit while this computer was off is added later.
+void SyncJournal()
   {
-   if(MQLInfoInteger(MQL_TESTER) || tr.type != TRADE_TRANSACTION_DEAL_ADD || !HistoryDealSelect(tr.deal)) return;
-   int f = FileOpen("ob2_journal.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, ',');
+   if(MQLInfoInteger(MQL_TESTER) || !TerminalInfoInteger(TERMINAL_CONNECTED) || !HistorySelect(0, TimeCurrent() + 86400)) return;
+   int f = FileOpen("ob2_journal.csv", FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
    if(f == INVALID_HANDLE) return;
-   if(FileSize(f) == 0) FileWrite(f, "account", "currency", "deal", "position", "symbol", "time", "entry", "type", "price", "volume", "profit", "swap", "commission", "magic", "balance");
+   long acc = AccountInfoInteger(ACCOUNT_LOGIN); string known = "|";
+   if(FileSize(f) == 0) FileWriteString(f, "account,currency,deal,position,symbol,time,entry,type,price,volume,profit,swap,commission,magic\r\n");
+   else while(!FileIsEnding(f))
+     {
+      string c[]; if(StringSplit(FileReadString(f), ',', c) > 2 && c[0] == IntegerToString(acc)) known += c[2] + "|";
+     }
    FileSeek(f, 0, SEEK_END);
-   ulong t = tr.deal;
-   FileWrite(f, AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_CURRENCY), t, HistoryDealGetInteger(t, DEAL_POSITION_ID), HistoryDealGetString(t, DEAL_SYMBOL),
-             TimeToString((datetime)HistoryDealGetInteger(t, DEAL_TIME), TIME_DATE | TIME_SECONDS), HistoryDealGetInteger(t, DEAL_ENTRY), HistoryDealGetInteger(t, DEAL_TYPE),
-             HistoryDealGetDouble(t, DEAL_PRICE), HistoryDealGetDouble(t, DEAL_VOLUME), HistoryDealGetDouble(t, DEAL_PROFIT), HistoryDealGetDouble(t, DEAL_SWAP),
-             HistoryDealGetDouble(t, DEAL_COMMISSION), HistoryDealGetInteger(t, DEAL_MAGIC), AccountInfoDouble(ACCOUNT_BALANCE));
+   for(int k = 0; k < HistoryDealsTotal(); k++)
+     {
+      ulong t = HistoryDealGetTicket(k);
+      if(t == 0 || StringFind(known, "|" + IntegerToString((long)t) + "|") >= 0) continue;
+      FileWriteString(f, StringFormat("%I64d,%s,%I64u,%I64d,%s,%s,%d,%d,%.5f,%.2f,%.2f,%.2f,%.2f,%I64d\r\n", acc, AccountInfoString(ACCOUNT_CURRENCY), t, HistoryDealGetInteger(t, DEAL_POSITION_ID),
+                      HistoryDealGetString(t, DEAL_SYMBOL), TimeToString((datetime)HistoryDealGetInteger(t, DEAL_TIME), TIME_DATE | TIME_SECONDS), (int)HistoryDealGetInteger(t, DEAL_ENTRY),
+                      (int)HistoryDealGetInteger(t, DEAL_TYPE), HistoryDealGetDouble(t, DEAL_PRICE), HistoryDealGetDouble(t, DEAL_VOLUME), HistoryDealGetDouble(t, DEAL_PROFIT),
+                      HistoryDealGetDouble(t, DEAL_SWAP), HistoryDealGetDouble(t, DEAL_COMMISSION), HistoryDealGetInteger(t, DEAL_MAGIC)));
+     }
    FileClose(f);
   }
+
+void OnTradeTransaction(const MqlTradeTransaction &tr, const MqlTradeRequest &rq, const MqlTradeResult &rs)
+  { if(tr.type == TRADE_TRANSACTION_DEAL_ADD) SyncJournal(); }
 
 int OnInit()
   {
@@ -104,7 +117,12 @@ int OnInit()
 
 void OnDeinit(const int reason) { EventKillTimer(); }
 void OnTick()  { Scan(); }
-void OnTimer() { Scan(); }
+void OnTimer()
+  {
+   Scan();
+   static datetime last = 0;
+   if(TimeLocal() - last >= 600) { last = TimeLocal(); SyncJournal(); }
+  }
 
 void Scan()
   {
